@@ -1,9 +1,14 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
+import '../provider/cart_provider.dart';
+import '../services/product_service.dart';
+import '../models/product_model.dart';
+import 'product_detail_screen.dart';
 
 class ShopScreen extends StatefulWidget {
   const ShopScreen({super.key});
@@ -12,331 +17,587 @@ class ShopScreen extends StatefulWidget {
   State<ShopScreen> createState() => _ShopScreenState();
 }
 
-class _ShopScreenState extends State<ShopScreen> {
+class _ShopScreenState extends State<ShopScreen> with TickerProviderStateMixin {
+  final productService = ProductService();
+  String selectedCategory = 'todas';
+  String searchQuery = '';
+  
+  // MAPS
   GoogleMapController? _mapController;
   bool _isMapCreated = false;
-  bool _isLoading = false;
+  bool _isLoadingLocation = false;
 
   static const LatLng tiendaLocation = LatLng(-12.065631, -75.211377);
-  static const String apiKey = "AIzaSyACrwgswTfgDMA9j4o-WLMGeG64QKtGW-0"; // ⚠️ pon tu clave válida
+  static const String apiKey = "AIzaSyACrwgswTfgDMA9j4o-WLMGeG64QKtGW-0";
 
   Position? _userPosition;
   Set<Marker> _markers = {};
   Set<Polyline> _polylines = {};
 
   String _modoActual = "driving";
-  String _modoTexto = "🚗 Auto";
   String _distancia = "Esperando...";
   String _duracion = "Esperando...";
+
+  late TabController _tabController;
+
+  final List<String> categories = [
+    'todas',
+    'Casual',
+    'Deportiva',
+    'Formal',
+    'Premium',
+    'Ofertas',
+  ];
 
   @override
   void initState() {
     super.initState();
+    _tabController = TabController(length: 2, vsync: this);
     _markers.add(const Marker(
       markerId: MarkerId('tienda'),
       position: tiendaLocation,
-      infoWindow: InfoWindow(title: 'GlowFit Store 🏬'),
+      infoWindow: InfoWindow(title: '🏬 Tienda Principal'),
     ));
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    _mapController?.dispose();
+    super.dispose();
   }
 
   Future<void> _getUserLocation() async {
     try {
-      setState(() => _isLoading = true);
+      setState(() => _isLoadingLocation = true);
       LocationPermission permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
       }
       if (permission == LocationPermission.deniedForever) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Permiso de ubicación denegado.')),
-        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Permiso de ubicación denegado.')),
+          );
+        }
         return;
       }
 
       _userPosition = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
+        locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
       );
 
       if (_isMapCreated && _mapController != null) {
-        _mapController!.animateCamera(CameraUpdate.newLatLngZoom(
-          LatLng(_userPosition!.latitude, _userPosition!.longitude),
-          14,
-        ));
+        _mapController!.animateCamera(
+          CameraUpdate.newLatLngBounds(
+            LatLngBounds(
+              southwest: LatLng(
+                _userPosition!.latitude < tiendaLocation.latitude
+                    ? _userPosition!.latitude
+                    : tiendaLocation.latitude,
+                _userPosition!.longitude < tiendaLocation.longitude
+                    ? _userPosition!.longitude
+                    : tiendaLocation.longitude,
+              ),
+              northeast: LatLng(
+                _userPosition!.latitude > tiendaLocation.latitude
+                    ? _userPosition!.latitude
+                    : tiendaLocation.latitude,
+                _userPosition!.longitude > tiendaLocation.longitude
+                    ? _userPosition!.longitude
+                    : tiendaLocation.longitude,
+              ),
+            ),
+            100,
+          ),
+        );
       }
+
+      _markers.add(
+        Marker(
+          markerId: const MarkerId('usuario'),
+          position: LatLng(_userPosition!.latitude, _userPosition!.longitude),
+          infoWindow: const InfoWindow(title: '📍 Tu ubicación'),
+        ),
+      );
 
       await _calcularRuta(_modoActual);
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text("Error obteniendo ubicación: $e")),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e')),
+        );
+      }
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) {
+        setState(() => _isLoadingLocation = false);
+      }
     }
   }
 
   Future<void> _calcularRuta(String modo) async {
     if (_userPosition == null) return;
 
-    setState(() {
-      _distancia = "Calculando...";
-      _duracion = "Calculando...";
-      _polylines.clear();
-    });
+    try {
+      final url =
+          'https://maps.googleapis.com/maps/api/directions/json?origin=${_userPosition!.latitude},${_userPosition!.longitude}&destination=${tiendaLocation.latitude},${tiendaLocation.longitude}&mode=$modo&key=$apiKey';
 
-    final url =
-        "https://maps.googleapis.com/maps/api/directions/json?"
-        "origin=${_userPosition!.latitude},${_userPosition!.longitude}"
-        "&destination=${tiendaLocation.latitude},${tiendaLocation.longitude}"
-        "&mode=$modo&language=es&key=$apiKey";
+      final response = await http.get(Uri.parse(url));
 
-    final response = await http.get(Uri.parse(url));
-    final data = json.decode(response.body);
+      if (response.statusCode == 200) {
+        final json = jsonDecode(response.body);
+        final routes = json['routes'];
 
-    if (data["status"] == "OK") {
-      final route = data["routes"][0];
-      final polylinePoints = route["overview_polyline"]["points"];
-      final legs = route["legs"][0];
-      final distancia = legs["distance"]["text"];
-      final duracion = legs["duration"]["text"];
-      final decodedPolyline = _decodePolyline(polylinePoints);
+        if (routes.isNotEmpty) {
+          final points = routes[0]['legs'][0];
+          _distancia = points['distance']['text'];
+          _duracion = points['duration']['text'];
 
-      setState(() {
-        _distancia = distancia;
-        _duracion = duracion;
-        _polylines.add(Polyline(
-          polylineId: const PolylineId("ruta"),
-          color: Colors.black,
-          width: 5,
-          points: decodedPolyline,
-        ));
-        _markers.add(Marker(
-          markerId: const MarkerId('user'),
-          position: LatLng(
-            _userPosition!.latitude,
-            _userPosition!.longitude,
-          ),
-          infoWindow: const InfoWindow(title: "Tu ubicación 📍"),
-        ));
-      });
-    } else {
-      if (data["status"] == "ZERO_RESULTS") {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            backgroundColor: Colors.black87,
-            content: Text("No hay ruta disponible. Cambiando a 🚗 Auto..."),
-          ),
-        );
-        _cambiarModo("driving");
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Error de API: ${data["status"]}")),
-        );
-        setState(() {
-          _distancia = "Error";
-          _duracion = "Error";
-        });
+          final polylinePoints = _decodificarPolyline(
+            routes[0]['overview_polyline']['points'],
+          );
+
+          setState(() {
+            _polylines.clear();
+            _polylines.add(
+              Polyline(
+                polylineId: const PolylineId('ruta'),
+                color: Colors.blue,
+                width: 5,
+                points: polylinePoints,
+              ),
+            );
+          });
+        }
       }
+    } catch (e) {
+      print('Error al calcular ruta: $e');
     }
   }
 
-  List<LatLng> _decodePolyline(String encoded) {
+  List<LatLng> _decodificarPolyline(String polyline) {
     List<LatLng> points = [];
-    int index = 0, len = encoded.length;
-    int lat = 0, lng = 0;
+    int index = 0;
+    int lat = 0;
+    int lng = 0;
 
-    while (index < len) {
-      int b, shift = 0, result = 0;
+    while (index < polyline.length) {
+      int result = 0;
+      int shift = 0;
+      int b;
       do {
-        b = encoded.codeUnitAt(index++) - 63;
+        b = polyline.codeUnitAt(index++) - 63;
         result |= (b & 0x1f) << shift;
         shift += 5;
       } while (b >= 0x20);
       int dlat = (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
       lat += dlat;
 
-      shift = 0;
       result = 0;
+      shift = 0;
       do {
-        b = encoded.codeUnitAt(index++) - 63;
+        b = polyline.codeUnitAt(index++) - 63;
         result |= (b & 0x1f) << shift;
         shift += 5;
       } while (b >= 0x20);
       int dlng = (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
       lng += dlng;
 
-      points.add(LatLng(lat / 1E5, lng / 1E5));
+      points.add(LatLng(lat / 1e5, lng / 1e5));
     }
     return points;
   }
 
-  Future<void> _abrirRuta() async {
-    if (_userPosition == null) return;
+  Future<void> _abrirEnMaps() async {
     final url =
-        "https://www.google.com/maps/dir/?api=1"
-        "&origin=${_userPosition!.latitude},${_userPosition!.longitude}"
-        "&destination=${tiendaLocation.latitude},${tiendaLocation.longitude}"
-        "&travelmode=$_modoActual";
-    final uri = Uri.parse(url);
-    if (await canLaunchUrl(uri)) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
+        'https://www.google.com/maps/dir/?api=1&destination=${tiendaLocation.latitude},${tiendaLocation.latitude}';
+    if (await canLaunchUrl(Uri.parse(url))) {
+      await launchUrl(Uri.parse(url));
     }
-  }
-
-  void _cambiarModo(String nuevoModo) {
-    setState(() {
-      _modoActual = nuevoModo;
-      if (nuevoModo == "driving") {
-        _modoTexto = "🚗 Auto";
-      } else if (nuevoModo == "walking") {
-        _modoTexto = "🚶 Caminando";
-      } else {
-        _modoTexto = "🏍️ Moto/Bici";
-      }
-    });
-    _calcularRuta(nuevoModo);
   }
 
   @override
   Widget build(BuildContext context) {
+    final cartProvider = Provider.of<CartProvider>(context);
+
     return Scaffold(
-      backgroundColor: Colors.white,
+      backgroundColor: Colors.grey.shade100,
       appBar: AppBar(
         title: const Text(
-          "Tienda GlowFit 🛍️",
-          style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
+          '🛒 Tienda',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
         ),
-        backgroundColor: Colors.white,
+        backgroundColor: Colors.pink,
         elevation: 2,
-        centerTitle: true,
-        iconTheme: const IconThemeData(color: Colors.black),
-      ),
-      body: Stack(
-        children: [
-          GoogleMap(
-            initialCameraPosition: const CameraPosition(
-              target: tiendaLocation,
-              zoom: 14,
-            ),
-            onMapCreated: (controller) {
-              _mapController = controller;
-              _isMapCreated = true;
-            },
-            myLocationEnabled: true,
-            zoomControlsEnabled: false,
-            markers: _markers,
-            polylines: _polylines,
-          ),
-          Positioned(
-            bottom: 15,
-            left: 10,
-            right: 10,
-            child: Column(
-              children: [
-                // 🔹 Tarjeta de información
-                Card(
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16)),
-                  color: Colors.white,
-                  elevation: 5,
-                  shadowColor: Colors.black12,
-                  child: Padding(
-                    padding: const EdgeInsets.all(16.0),
-                    child: Column(
-                      children: [
-                        Text("Ruta recomendada ($_modoTexto)",
-                            style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.black)),
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                          children: [
-                            _infoItem(Icons.route, _distancia, "Distancia"),
-                            _infoItem(Icons.timer, _duracion, "Duración"),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        ElevatedButton.icon(
-                          onPressed: _abrirRuta,
-                          icon: const Icon(Icons.navigation, color: Colors.white),
-                          label: const Text("Abrir en Google Maps"),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.black,
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 10),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          ),
-                        ),
-                      ],
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: const [
+            Tab(icon: Icon(Icons.store), text: 'Productos'),
+            Tab(icon: Icon(Icons.location_on), text: 'Ubicación'),
+          ],
+        ),
+        actions: [
+          Stack(
+            children: [
+              IconButton(
+                icon: const Icon(Icons.shopping_cart),
+                onPressed: () {},
+              ),
+              if (cartProvider.cartItems.isNotEmpty)
+                Positioned(
+                  right: 8,
+                  top: 8,
+                  child: Container(
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: Colors.red,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+                    child: Text(
+                      '${cartProvider.cartItems.length}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      textAlign: TextAlign.center,
                     ),
                   ),
                 ),
-
-                const SizedBox(height: 15),
-
-                // 🔹 Botones centrados
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    _modoButton("driving", "🚗 Auto"),
-                    const SizedBox(width: 10),
-                    _modoButton("walking", "🚶 Caminando"),
-                    const SizedBox(width: 10),
-                    _modoButton("bicycling", "🏍️ Moto/Bici"),
-                  ],
-                ),
-
-                const SizedBox(height: 15),
-
-                FloatingActionButton(
-                  backgroundColor: Colors.black,
-                  child: _isLoading
-                      ? const CircularProgressIndicator(color: Colors.white)
-                      : const Icon(Icons.my_location, color: Colors.white),
-                  onPressed: _isLoading ? null : _getUserLocation,
-                ),
-              ],
-            ),
+            ],
           ),
+        ],
+      ),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          // TAB 1: PRODUCTOS
+          _buildProductosTab(cartProvider),
+          // TAB 2: UBICACIÓN
+          _buildUbicacionTab(),
         ],
       ),
     );
   }
 
-  Widget _infoItem(IconData icon, String valor, String titulo) {
-    return Column(
-      children: [
-        Icon(icon, color: Colors.black),
-        const SizedBox(height: 4),
-        Text(valor,
-            style: const TextStyle(
-                fontWeight: FontWeight.bold, fontSize: 16, color: Colors.black)),
-        Text(titulo,
-            style: const TextStyle(color: Colors.black54, fontSize: 13)),
-      ],
+  // ========== TAB DE PRODUCTOS ==========
+  Widget _buildProductosTab(CartProvider cartProvider) {
+    return SingleChildScrollView(
+      child: Column(
+        children: [
+          // 🔍 BUSCADOR
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: TextField(
+              onChanged: (value) => setState(() => searchQuery = value),
+              decoration: InputDecoration(
+                hintText: '🔍 Buscar producto...',
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                prefixIcon: const Icon(Icons.search),
+              ),
+            ),
+          ),
+
+          // 🏷️ CATEGORÍAS
+          SizedBox(
+            height: 50,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              itemCount: categories.length,
+              itemBuilder: (context, index) {
+                final category = categories[index];
+                final isSelected = selectedCategory == category;
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: FilterChip(
+                    label: Text(category),
+                    selected: isSelected,
+                    onSelected: (selected) {
+                      setState(() => selectedCategory = category);
+                    },
+                    backgroundColor: Colors.white,
+                    selectedColor: Colors.pink,
+                    labelStyle: TextStyle(
+                      color: isSelected ? Colors.white : Colors.grey,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // 📦 PRODUCTOS
+          FutureBuilder<List<ProductModel>>(
+            future: selectedCategory == 'todas'
+                ? productService.getAllProducts()
+                : productService.getProductsByCategory(selectedCategory),
+            builder: (context, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting) {
+                return const Padding(
+                  padding: EdgeInsets.all(32),
+                  child: CircularProgressIndicator(),
+                );
+              }
+
+              if (!snapshot.hasData || snapshot.data!.isEmpty) {
+                return Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Column(
+                      children: const [
+                        Icon(
+                          Icons.shopping_bag_outlined,
+                          size: 80,
+                          color: Colors.grey,
+                        ),
+                        SizedBox(height: 16),
+                        Text(
+                          'No hay productos en esta categoría',
+                          style: TextStyle(fontSize: 16, color: Colors.grey),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }
+
+              final filtered = snapshot.data!
+                  .where((p) => p.name.toLowerCase().contains(searchQuery.toLowerCase()))
+                  .toList();
+
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    crossAxisSpacing: 12,
+                    mainAxisSpacing: 12,
+                    childAspectRatio: 0.75,
+                  ),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) {
+                    final product = filtered[index];
+                    return GestureDetector(
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) =>
+                                ProductDetailScreen(product: product),
+                          ),
+                        );
+                      },
+                      child: Card(
+                        elevation: 3,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: ClipRRect(
+                                borderRadius: const BorderRadius.only(
+                                  topLeft: Radius.circular(12),
+                                  topRight: Radius.circular(12),
+                                ),
+                                child: Image.network(
+                                  product.imageUrl,
+                                  fit: BoxFit.cover,
+                                  width: double.infinity,
+                                  errorBuilder: (context, error, stack) =>
+                                      const Icon(Icons.image_not_supported),
+                                ),
+                              ),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.all(8),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    product.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.pink[100],
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      product.category,
+                                      style: const TextStyle(
+                                        fontSize: 10,
+                                        color: Colors.pink,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Text(
+                                        '\$${product.price.toStringAsFixed(2)}',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 13,
+                                          color: Colors.pink,
+                                        ),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: product.stock > 0
+                                              ? Colors.green[100]
+                                              : Colors.red[100],
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: Text(
+                                          product.stock > 0
+                                              ? '📦 ${product.stock}'
+                                              : 'Sin stock',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            color: product.stock > 0
+                                                ? Colors.green
+                                                : Colors.red,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 20),
+        ],
+      ),
     );
   }
 
-  Widget _modoButton(String modo, String texto) {
-    final isActive = _modoActual == modo;
-    return ElevatedButton(
-      onPressed: () => _cambiarModo(modo),
-      style: ElevatedButton.styleFrom(
-        backgroundColor: isActive ? Colors.black : Colors.white,
-        foregroundColor: isActive ? Colors.white : Colors.black,
-        side: BorderSide(
-            color: isActive ? Colors.black : Colors.grey.shade400, width: 1),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      ),
-      child: Text(
-        texto,
-        style: const TextStyle(fontWeight: FontWeight.bold),
-      ),
+  // ========== TAB DE UBICACIÓN ==========
+  Widget _buildUbicacionTab() {
+    return Column(
+      children: [
+        // MAPA
+        Expanded(
+          child: GoogleMap(
+            initialCameraPosition: const CameraPosition(
+              target: tiendaLocation,
+              zoom: 14,
+            ),
+            markers: _markers,
+            polylines: _polylines,
+            onMapCreated: (controller) {
+              setState(() {
+                _mapController = controller;
+                _isMapCreated = true;
+              });
+            },
+          ),
+        ),
+        // INFO Y BOTONES
+        Container(
+          color: Colors.white,
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.directions, color: Colors.blue),
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Distancia:', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                      Text(_distancia, style: const TextStyle(fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                  const SizedBox(width: 30),
+                  const Icon(Icons.schedule, color: Colors.orange),
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Duración:', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                      Text(_duracion, style: const TextStyle(fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: _getUserLocation,
+                      icon: const Icon(Icons.my_location),
+                      label: _isLoadingLocation
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('Mi Ubicación'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.blue,
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: _abrirEnMaps,
+                      icon: const Icon(Icons.open_in_new),
+                      label: const Text('Abrir en Maps'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.green,
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
